@@ -200,7 +200,7 @@ const requestExtras = (cfg) => ({
 const HTTP_HINT = {
   400: '请求被拒绝',
   401: '密钥无效或已过期',
-  403: '无权访问该模型',
+  403: '无权访问该模型（或请求被服务商的网关拦截）',
   404: '接口地址或模型不存在（Base URL 通常要以 /v1 结尾）',
   413: '文本太长，超出模型上限',
   429: '请求过于频繁或额度不足',
@@ -1014,6 +1014,24 @@ async function extractTerms(cfg, scope, source, target, signal) {
 
 /* ---------- 请求 ---------- */
 
+/* 扩展发出的 POST 会被 Chrome 带上 Origin: chrome-extension://<id>，fetch 自己去不掉。
+   有些中转站的网关见到不在白名单里的 Origin 就直接回空的 403（同一个密钥 curl 却能通），
+   所以用 declarativeNetRequest 把本扩展自己发出的请求的 Origin 摘掉。
+   会话规则随浏览器重启清空，service worker 每次启动都重新登记一遍。 */
+const ORIGIN_RULE_ID = 1;
+const originStripped = Promise.resolve(
+  chrome.declarativeNetRequest?.updateSessionRules({
+    removeRuleIds: [ORIGIN_RULE_ID],
+    addRules: [
+      {
+        id: ORIGIN_RULE_ID,
+        action: { type: 'modifyHeaders', requestHeaders: [{ header: 'origin', operation: 'remove' }] },
+        condition: { initiatorDomains: [chrome.runtime.id], resourceTypes: ['xmlhttprequest'] },
+      },
+    ],
+  })
+).catch(() => {}); // 登记失败就照旧带着 Origin 发，不挡翻译
+
 /* 查词和抽术语要唯一解，段落要通顺，所以温度分档 */
 const TEMPERATURE = { term: 0, text: 0.2, block: 0.3, glossary: 0, polish: 0.2 };
 // 纠错要的是听话，不是通顺
@@ -1069,6 +1087,7 @@ async function request(cfg, job, onChunk, signal) {
       body: JSON.stringify({ ...body, ...extra }),
     });
 
+  await originStripped;
   alive();
   try {
     // 读配置期间就被取消（气泡关掉、译文收起）：一个字节都不用发
